@@ -1,0 +1,114 @@
+# Docker Compose - Financial ETL Pipeline
+# Airflow 2.9.3 + PostgreSQL (metadata) + PostgreSQL (data warehouse)
+
+x-airflow-common: &airflow-common
+  build: .
+  image: financial-etl-airflow:latest
+  env_file:
+    - .env
+  environment:
+    AIRFLOW__CORE__EXECUTOR: ${AIRFLOW__CORE__EXECUTOR}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW__CORE__FERNET_KEY}
+    AIRFLOW__CORE__LOAD_EXAMPLES: ${AIRFLOW__CORE__LOAD_EXAMPLES}
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_AIRFLOW_USER}:${POSTGRES_AIRFLOW_PASSWORD}@postgres-airflow:5432/${POSTGRES_AIRFLOW_DB}
+    AIRFLOW__WEBSERVER__SECRET_KEY: supersecretkey123
+    AIRFLOW__API__TEST_CONNECTION: Enabled
+    AIRFLOW_CONN_POSTGRES_DW: "postgresql://lucas:financialdata2024@postgres-dw:5432/financial_dw"
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+    - ./data:/opt/airflow/data
+  depends_on:
+    postgres-airflow:
+      condition: service_healthy
+  networks:
+    - airflow-net
+
+services:
+
+  # --- PostgreSQL: Airflow internal metadata ---
+  postgres-airflow:
+    image: postgres:15
+    container_name: postgres-airflow
+    environment:
+      POSTGRES_USER: ${POSTGRES_AIRFLOW_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_AIRFLOW_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_AIRFLOW_DB}
+    volumes:
+      - postgres_airflow_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_AIRFLOW_USER}"]
+      interval: 10s
+      retries: 5
+      start_period: 10s
+    networks:
+      - airflow-net
+
+  # --- PostgreSQL: Financial data warehouse ---
+  postgres-dw:
+    image: postgres:15
+    container_name: postgres-dw
+    environment:
+      POSTGRES_USER: ${POSTGRES_DW_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_DW_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DW_DB}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_dw_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_DW_USER}"]
+      interval: 10s
+      retries: 5
+      start_period: 10s
+    networks:
+      - airflow-net
+
+  # --- Airflow: database initialization (runs once) ---
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate &&
+        airflow users create \
+          --username admin \
+          --password admin \
+          --firstname Lucas \
+          --lastname Boros \
+          --role Admin \
+          --email lucas@financialetl.com
+    restart: "no"
+
+  # --- Airflow: web interface (port 8080) ---
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: airflow-webserver
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+
+  # --- Airflow: scheduler (reads DAGs, triggers runs) ---
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    command: scheduler
+    restart: always
+
+volumes:
+  postgres_airflow_data:
+  postgres_dw_data:
+
+networks:
+  airflow-net:
+    driver: bridge

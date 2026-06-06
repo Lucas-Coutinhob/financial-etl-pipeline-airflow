@@ -1,0 +1,12 @@
+Data Source: Yahoo Finance API
+Library: yfinance 1.4.1 (https://pypi.org/project/yfinance/)
+
+This project does not use a static dataset.
+Data is fetched automatically by the Airflow DAG (financial_etl_daily)
+on each execution via the Yahoo Finance API.
+
+To collect data manually:
+    import yfinance as yf
+    df = yf.download("PETR4.SA", period="1mo", auto_adjust=True)
+
+Assets tracked: CRPT11.SA, BOTZ, PETR4.SA, VALE3.SA, ITUB4.SA, AAPL, NVDA, SPY

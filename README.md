@@ -7,13 +7,13 @@
 ![yfinance](https://img.shields.io/badge/yfinance-1.4.1-brightgreen)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-Automated daily ETL pipeline orchestrated by Apache Airflow, running inside Docker containers, extracting real stock price data from Yahoo Finance and loading it into a PostgreSQL data warehouse with calculated financial metrics.
+Automated multi-DAG financial data pipeline orchestrated by Apache Airflow inside Docker, extracting real stock prices from Yahoo Finance, validating data quality, and computing business metrics in a PostgreSQL data warehouse.
 
 ---
 
 ## Business Context
 
-Financial data pipelines are at the core of investment platforms, fintechs, and risk management systems. This project simulates a production-grade workflow where raw market data is automatically collected, enriched with derived metrics, and stored in a structured warehouse ready for analysis or downstream consumption.
+Financial data pipelines are at the core of investment platforms, fintechs, and risk management systems. This project implements a production-grade workflow where raw market data is automatically collected, validated against quality rules, enriched with derived metrics, and aggregated into business-ready tables.
 
 The pipeline tracks 8 assets across B3 (Brazilian stock exchange) and US markets, covering equity, ETF, and crypto-index instruments.
 
@@ -28,11 +28,28 @@ Docker Compose Environment
 ├── postgres-airflow      Airflow internal metadata database
 └── postgres-dw           Financial data warehouse (port 5433)
 
-DAG: financial_etl_daily (weekdays at 23:00 UTC)
-├── Task 1: create_table   Ensuring destination table exists
-├── Task 2: extract        Fetching 35 days of price history via yfinance
-├── Task 3: transform      Calculating daily return, MA7, MA30, volatility
-└── Task 4: load           Upserting records into PostgreSQL
+DAG 1: financial_etl_daily (weekdays at 23:00 UTC)
+├── create_table           Ensuring destination table exists
+├── extract                Fetching 35 days of price history via yfinance
+├── transform              Calculating daily return, MA7, MA30, volatility
+├── load                   Upserting records into PostgreSQL
+└── trigger_quality_checks Triggering DAG 2 via TriggerDagRunOperator
+
+DAG 2: financial_quality_checks (triggered by DAG 1)
+├── check_row_count        Minimum tickers loaded per run
+├── check_null_prices      Null percentage below threshold
+├── check_negative_prices  Zero tolerance for negative prices
+├── check_volume_anomaly   Zero-volume detection on trading days
+├── check_date_freshness   Data staleness within acceptable range
+├── quality_summary        Consolidated validation report
+└── trigger_aggregations   Triggering DAG 3 via TriggerDagRunOperator
+
+DAG 3: financial_aggregations (triggered by DAG 2)
+├── create_aggregation_tables  Ensuring destination tables exist
+├── daily_summary              Best/worst assets, volume, return split
+├── portfolio_performance      Avg return, volatility, Sharpe proxy
+├── volatility_ranking         Risk-adjusted return ranking per asset
+└── aggregation_summary        Final row count report
 ```
 
 ---
@@ -42,10 +59,12 @@ DAG: financial_etl_daily (weekdays at 23:00 UTC)
 | Metric | Value |
 |--------|-------|
 | Assets tracked | 8 (B3 + NYSE + NASDAQ) |
-| Records loaded | 192 rows (35-day window) |
-| Pipeline duration | ~11 seconds end-to-end |
-| Most volatile asset | NVDA (30d volatility: 4.78%) |
-| NVDA avg daily return | +5.77% in the tracked period |
+| DAGs orchestrated | 3 (ETL, Quality, Aggregation) |
+| Total tasks | 17 across all DAGs |
+| Pipeline duration | ~30 seconds end-to-end (full chain) |
+| Data quality checks | 5 automated validations |
+| Aggregation tables | 3 (daily summary, portfolio, ranking) |
+| Alert system | SMTP email on any task failure |
 | Upsert strategy | ON CONFLICT DO UPDATE (idempotent) |
 
 ---
@@ -58,19 +77,34 @@ DAG: financial_etl_daily (weekdays at 23:00 UTC)
 | BOTZ | Global X Robotics & AI ETF | NYSE |
 | PETR4.SA | Petrobras | B3 |
 | VALE3.SA | Vale | B3 |
-| ITUB4.SA | Itaú Unibanco | B3 |
+| ITUB4.SA | Itau Unibanco | B3 |
 | AAPL | Apple | NASDAQ |
 | NVDA | NVIDIA | NASDAQ |
 | SPY | S&P 500 ETF | NYSE |
 
 ---
 
-## Financial Metrics Calculated
+## Data Quality Checks
 
-- **daily_return** - percentage price change from previous close
-- **ma_7** - 7-day simple moving average of closing price
-- **ma_30** - 30-day simple moving average of closing price
-- **volatility_30** - 30-day rolling standard deviation of daily returns
+| Check | Rule | Behavior |
+|-------|------|----------|
+| Row count | >= 6 tickers per run | Hard fail |
+| Null prices | <= 5% null close values | Hard fail |
+| Negative prices | Zero tolerance | Hard fail |
+| Volume anomaly | Zero volume on weekdays | Warning only |
+| Date freshness | Data no older than 5 days | Hard fail |
+
+Quality checks run in parallel for performance. If any hard-fail check fails, DAG 3 (aggregations) does not execute, protecting downstream tables from corrupted data.
+
+---
+
+## Business Metrics Computed
+
+**Daily Summary:** best and worst performing asset per day, total market volume, average return, count of positive vs negative tickers.
+
+**Portfolio Performance:** average daily return across all assets, average volatility, most and least volatile tickers, simplified Sharpe ratio proxy (return per unit of risk).
+
+**Volatility Ranking:** all 8 assets ranked by risk-adjusted return, classified as low_risk (< 1%), medium_risk (1-3%), or high_risk (> 3%) based on 30-day rolling volatility.
 
 ---
 
@@ -79,15 +113,18 @@ DAG: financial_etl_daily (weekdays at 23:00 UTC)
 ```
 financial-etl-pipeline-airflow/
 ├── dags/
-│   └── financial_etl.py      DAG definition with TaskFlow API
-├── logs/                     Airflow task execution logs
-├── plugins/                  Custom Airflow plugins (empty)
+│   ├── financial_etl.py              DAG 1: ETL pipeline with TaskFlow API
+│   ├── financial_quality_checks.py   DAG 2: data validation checks
+│   └── financial_aggregations.py     DAG 3: business metric aggregations
+├── logs/                             Airflow task execution logs
+├── plugins/                          Custom Airflow plugins
 ├── data/
-│   └── DOWNLOAD_HERE.txt     Data source instructions
-├── Dockerfile                Custom Airflow image with dependencies
-├── docker-compose.yml        Multi-service Docker environment
-├── .env                      Environment variables (not committed)
+│   └── DOWNLOAD_HERE.txt             Data source instructions
+├── Dockerfile                        Custom Airflow image with dependencies
+├── docker-compose.yml                Multi-service Docker environment
+├── .env.example                      Environment variable template
 ├── .gitignore
+├── LICENSE
 └── README.md
 ```
 
@@ -103,6 +140,7 @@ financial-etl-pipeline-airflow/
 | yfinance 1.4.1 | Yahoo Finance market data extraction |
 | pandas | In-memory data transformation |
 | psycopg2 | PostgreSQL Python adapter |
+| Gmail SMTP | Email alerting on task failures |
 
 ---
 
@@ -112,6 +150,7 @@ financial-etl-pipeline-airflow/
 
 - Docker Desktop (Windows/Mac) or Docker Engine (Linux)
 - Git
+- Gmail account with App Password (for alerts)
 
 ### Setup
 
@@ -122,7 +161,7 @@ cd financial-etl-pipeline-airflow
 
 # 2. Create the .env file
 cp .env.example .env
-# Edit .env and set your own FERNET_KEY (see instructions inside)
+# Edit .env: set FERNET_KEY, SMTP credentials, and database passwords
 
 # 3. Initialize Airflow metadata database
 docker compose up airflow-init
@@ -133,7 +172,8 @@ docker compose up -d
 # 5. Access Airflow UI
 # Open http://localhost:8080 (admin / admin)
 
-# 6. Activate the DAG financial_etl_daily and trigger manually
+# 6. Activate all 3 DAGs and trigger financial_etl_daily
+# The chain runs automatically: ETL -> Quality Checks -> Aggregations
 ```
 
 ### Generating a Fernet Key
@@ -147,25 +187,31 @@ docker exec --user airflow airflow-webserver python -c \
 
 ```bash
 docker exec -it postgres-dw psql -U lucas -d financial_dw -c \
-  "SELECT ticker, COUNT(*) as rows, MIN(date) as first_date, MAX(date) as last_date
-   FROM stock_prices GROUP BY ticker ORDER BY ticker;"
+  "SELECT 'stock_prices' as tbl, COUNT(*) FROM stock_prices
+   UNION ALL SELECT 'daily_summary', COUNT(*) FROM daily_summary
+   UNION ALL SELECT 'portfolio_performance', COUNT(*) FROM portfolio_performance
+   UNION ALL SELECT 'volatility_ranking', COUNT(*) FROM volatility_ranking;"
 ```
 
 ---
 
 ## Design Decisions
 
-**Persistent PostgreSQL over SQLite** - Airflow's default SQLite backend does not support concurrent task execution. PostgreSQL is required for any production-like setup with parallel workers.
+**Multi-DAG orchestration over monolithic DAG** - Three separate DAGs (ETL, Quality, Aggregation) instead of one large DAG. Each DAG has a single responsibility, can be triggered and debugged independently, and teams in production can own different DAGs without interfering with each other.
 
-**Two separate PostgreSQL instances** - Airflow's internal metadata and the financial data warehouse are intentionally isolated. Mixing them would couple infrastructure concerns.
+**TriggerDagRunOperator with wait_for_completion=False** - DAG 1 triggers DAG 2 but does not block waiting for it. This prevents a slow downstream DAG from holding resources in the upstream DAG. Each DAG marks success independently.
 
-**TaskFlow API over classic operators** - Airflow 2.x's `@task` decorator produces cleaner, more readable DAG code. XComs between tasks are handled implicitly, reducing boilerplate.
+**Quality checks as a gate before aggregations** - If any hard-fail quality check fails, the aggregation DAG never runs. This prevents corrupted or incomplete data from flowing into business metrics tables.
 
-**Upsert instead of insert** - The `ON CONFLICT DO UPDATE` strategy makes the pipeline idempotent. Re-running for the same date range updates existing records rather than failing or duplicating.
+**Parallel quality checks** - All 5 data quality checks run simultaneously since they query the database independently. This is the fan-out/fan-in pattern: spread work across parallel tasks, then converge results into a summary.
 
-**create_table as a DAG task** - Table initialization is part of the pipeline, not a manual prerequisite. This eliminates human setup steps and makes the pipeline self-contained after `docker compose up`.
+**SMTP email alerts with dual mechanism** - Both Airflow's native email_on_failure and a custom on_failure_callback send alerts. The native email is the safety net; the custom callback provides richer context (DAG name, task name, error details, log URL).
 
-**LocalExecutor for development** - CeleryExecutor and KubernetesExecutor add significant complexity without benefit at this scale. LocalExecutor is the correct choice for single-machine setups.
+**Upsert strategy across all tables** - Every INSERT uses ON CONFLICT DO UPDATE, making all DAGs idempotent. Re-running any DAG for the same date updates records rather than duplicating them.
+
+**SQL-first aggregations** - Aggregation queries run inside PostgreSQL via hook.run(), not in pandas. This is push-down computation: processing happens where the data lives, avoiding unnecessary data transfer between the database and Python.
+
+**Sharpe proxy transparency** - The portfolio_performance table calculates return-per-unit-of-risk, explicitly documented as NOT a real Sharpe ratio (which requires the risk-free rate). Documenting metric limitations is as important as computing them.
 
 ---
 
@@ -175,7 +221,7 @@ docker exec -it postgres-dw psql -U lucas -d financial_dw -c \
 Data Science student at IESB | ETL/BI Intern at Plano Consultoria
 
 - GitHub: [github.com/Lucas-Coutinhob](https://github.com/Lucas-Coutinhob)
-- LinkedIn: [linkedin.com/in/lucas-coutinho-boros](https://linkedin.com/in/lucas-coutinho-boros)
+- LinkedIn: [linkedin.com/www.linkedin.com/in/datalucasboros](https://linkedin.com/in/datalucasboros)
 
 ---
 

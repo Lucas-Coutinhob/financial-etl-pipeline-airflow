@@ -1,18 +1,20 @@
-# Financial ETL Pipeline - Daily DAG
+# Financial ETL Pipeline - Daily DAG (v2)
 # Extracting, transforming, and loading stock price data from Yahoo Finance
+# Added: email alerts on failure, DAG trigger chaining
 # Author: Lucas Coutinho Boros
-# Updated: 2026-06-05
+# Updated: 2026-06-17
 
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime, timedelta
 
 import pandas as pd
 import yfinance as yf
 from airflow.decorators import dag, task
+from airflow.operators.trigger_dagrun import TriggerDagRunOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
+from airflow.utils.email import send_email
 
 # Configuring logger
 log = logging.getLogger(__name__)
@@ -29,13 +31,54 @@ TICKERS = [
     "SPY",        # S&P 500 ETF - NYSE
 ]
 
+ALERT_EMAIL = "intelligencematteo@gmail.com"
+
+
+def failure_alert(context):
+    """Sending email alert when a task fails.
+
+    The 'context' parameter is automatically injected by Airflow
+    and contains metadata about the failed task: which DAG, which task,
+    when it failed, the exception message, and the log URL.
+
+    This function is called via on_failure_callback - Airflow executes it
+    automatically whenever a task transitions to 'failed' state.
+    """
+    task_instance = context.get("task_instance")
+    dag_id = context.get("dag").dag_id
+    task_id = task_instance.task_id
+    execution_date = context.get("execution_date")
+    exception = context.get("exception")
+    log_url = task_instance.log_url
+
+    subject = f"[Airflow ALERT] Task failed: {task_id} in {dag_id}"
+
+    body = f"""
+    <h3>Task Failure Alert</h3>
+    <p><strong>DAG:</strong> {dag_id}</p>
+    <p><strong>Task:</strong> {task_id}</p>
+    <p><strong>Execution Date:</strong> {execution_date}</p>
+    <p><strong>Error:</strong> {exception}</p>
+    <p><a href="{log_url}">View Full Log</a></p>
+    """
+
+    send_email(
+        to=ALERT_EMAIL,
+        subject=subject,
+        html_content=body,
+    )
+    log.info("Failure alert email sent to %s", ALERT_EMAIL)
+
+
 # Defining default DAG arguments
 DEFAULT_ARGS = {
     "owner": "lucas",
     "retries": 2,
     "retry_delay": timedelta(minutes=5),
-    "email_on_failure": False,
+    "email": [ALERT_EMAIL],
+    "email_on_failure": True,
     "email_on_retry": False,
+    "on_failure_callback": failure_alert,
 }
 
 
@@ -225,7 +268,8 @@ def financial_etl_daily():
                 ))
                 inserted += 1
             except Exception as e:
-                log.error("Failed to insert row %s %s: %s", row["ticker"], row["date"], str(e))
+                log.error("Failed to insert row %s %s: %s",
+                          row["ticker"], row["date"], str(e))
                 skipped += 1
                 continue
 
@@ -233,14 +277,24 @@ def financial_etl_daily():
         cursor.close()
         conn.close()
 
-        log.info("Load complete - inserted/updated: %d, skipped: %d", inserted, skipped)
+        log.info("Load complete - inserted/updated: %d, skipped: %d",
+                 inserted, skipped)
 
-    # Defining task dependencies using TaskFlow API
+    # Triggering DAG 2 after successful load
+    trigger_quality_checks = TriggerDagRunOperator(
+        task_id="trigger_quality_checks",
+        trigger_dag_id="financial_quality_checks",
+        wait_for_completion=False,
+        reset_dag_run=True,
+    )
+
+    # Defining task dependencies
     table = create_table()
     raw = extract()
     transformed = transform(raw)
-    load(transformed)
+    loaded = load(transformed)
     table >> raw
+    loaded >> trigger_quality_checks
 
 
 # Instantiating the DAG
